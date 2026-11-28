@@ -196,6 +196,8 @@ namespace vsid::fpln
 		int updateCounter = 0;
 		std::string request = "";
 		long long reqTime = -1;
+		long long lastReqMsgTime = -1; // newest applied non-departure request msg time (received), -1 if none - used to ignore stale msgs
+		bool lastReqMsgByDep = false; // a rwy departure request was applied after lastReqMsgTime - an equal time is stale as well
 		bool validEquip = true;
 		std::string gndState = "";
 		bool ctl = false;
