@@ -130,6 +130,7 @@ const std::string ERROR_TIME_ZONE = "E090";
 
 // other values
 
-const double SYNC_TIMEOUT_SECONDS = 0.5;
+const double SYNC_TIMEOUT_SECONDS = 2.0; // must exceed a network round trip (echo seen after ~1 s)
+const long long SYNC_MAX_REQ_AHEAD_SECONDS = 600; // received requests further ahead of the local clock are ignored (bogus / 3rd party timestamps)
 const int MAX_ATC_FAIL_COUNT = 5;
 const int SYNC_SLEEP_MS = 150;
