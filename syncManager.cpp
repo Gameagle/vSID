@@ -22,8 +22,35 @@ void vsid::sync::SyncManager::add(const std::string& callsign, const std::string
 
 	if (!qcs.empty() && vsid::utils::svEqualCi(qcs.back().newScratch, newScratch)) return;
 
-	vsid::Logger::log(LogLevel::Debug, std::format("[{}] adding New: [{}] Old: [{}] to sync queue.",
-		callsign, trimmedNew, trimmedOld), DebugLevel::Sync);
+	// never keep a vSID msg as old scratch pad - restoring it would re-send a stale command to all clients
+
+	if (vsid::utils::startsWithCi(trimmedOld, ".vsid"))
+	{
+		std::string replacement = qcs.empty() ? "" : qcs.back().oldScratch;
+
+		vsid::Logger::log(
+			LogLevel::Debug,
+			DebugLevel::Sync,
+			false,
+			"[{}] throwing away old scratch pad [{}] as it is a vSID msg. "
+			"Using [{}] instead.",
+			callsign,
+			trimmedOld,
+			replacement
+		);
+
+		trimmedOld = std::move(replacement);
+	}
+
+	vsid::Logger::log(
+		LogLevel::Debug,
+		DebugLevel::Sync,
+		false,
+		"[{}] adding New: [{}] Old: [{}] to sync queue.",
+		callsign, 
+		trimmedNew,
+		trimmedOld
+	);
 
 	qcs.push_back({ std::move(trimmedNew), std::move(trimmedOld)});
 
