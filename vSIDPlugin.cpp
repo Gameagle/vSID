@@ -4274,13 +4274,35 @@ bool vsid::VSIDPlugin::OnCompileCommand(const char* sCommandLine)
 				EuroScopePlugIn::CFlightPlan FlightPlan = FlightPlanSelect(callsign.c_str());
 				if (!FlightPlan.IsValid()) continue;
 
-				vsid::Logger::log(LogLevel::Debug, std::format("[{}] syncing...", callsign), vsid::DebugLevel::Sync);
+				vsid::Logger::log(
+					LogLevel::Debug,
+					vsid::DebugLevel::Sync,
+					false,
+					"[{}] syncing...",
+					callsign
+				);
 
 				std::string_view adep = FlightPlan.GetFlightPlanData().GetOrigin();
 				std::string_view ades = FlightPlan.GetFlightPlanData().GetDestination();
 				std::string oldScratchPad = FlightPlan.GetControllerAssignedData().GetScratchPadString();
 
-				// #dev - temporary info who synced	
+				// #dev - temporary info who synced
+				// never write back a vSID msg - it would re-send a stale command to all clients
+				if (vsid::utils::startsWithCi(vsid::utils::trim(oldScratchPad), ".vsid"))
+				{
+					vsid::Logger::log(
+						LogLevel::Debug,
+						vsid::DebugLevel::Sync,
+						false,
+						"[{}] (sync cmd) throwing away old scratch pad [{}] as it is a vSID msg. "
+						"Restoring empty scratch pad instead.",
+						callsign,
+						oldScratchPad
+					);
+
+					oldScratchPad.clear();
+				}
+
 				FlightPlan.GetControllerAssignedData().SetScratchPadString(syncMyCallsign.c_str());
 				FlightPlan.GetControllerAssignedData().SetScratchPadString(oldScratchPad.c_str());
 				// end dev
@@ -5309,13 +5331,62 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 							// MONITOR: legacy request type, departure only exists as rwy departure
 							vsid::Logger::log(
 								LogLevel::Debug,
-								std::format("[{}] dropping legacy request type [{}] from scratch [{}]", callsign, reqType, scratchpad),
-								vsid::DebugLevel::Req);
+								vsid::DebugLevel::Req,
+								false,
+								"[{}] dropping legacy request type [{}] from scratch [{}]",
+								callsign,
+								reqType,
+								scratchpad
+							);
 
 							return;
 						}
 
 						long long reqTime = std::stoll(req.at(1));
+
+						// ignore stale, replayed or bogus request msgs - local decision only, the scratch pad is left untouched
+						// (rwy departure is exempt: its timestamps are positions in the departure sequence)
+
+						const bool isDep = isRwyReq && reqType == "departure";
+						const long long lastReqTime = processedFpln->lastReqMsgTime;
+						const bool lastReqByDep = processedFpln->lastReqMsgByDep;
+
+						if (!isDep)
+						{
+							const long long now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count();
+							std::string reason = "";
+
+							if (lastReqTime >= 0 && reqTime < lastReqTime)
+								reason = std::format("older than the newest applied request [{}]", lastReqTime);
+							else if (lastReqTime >= 0 && reqTime == lastReqTime && lastReqByDep)
+								reason = std::format(
+									"equal to the newest applied request [{}] after a rwy departure request",
+									lastReqTime
+									);
+							else if (reqTime > now + SYNC_MAX_REQ_AHEAD_SECONDS)
+								reason = std::format(
+									"more than [{}] seconds ahead of the local time [{}]",
+									SYNC_MAX_REQ_AHEAD_SECONDS,
+									now
+									);
+
+							if (!reason.empty())
+							{
+								vsid::Logger::log(
+									LogLevel::Debug,
+									vsid::DebugLevel::Req,
+									false,
+									"[{}] ignoring request [{}] from scratch [{}]. Its timestamp [{}] is {}.",
+									callsign,
+									reqType,
+									scratchpad,
+									reqTime,
+									reason
+								);
+
+								return;
+							}
+						}
 
 						// clear all possible requests before setting a new one
 
@@ -5323,7 +5394,7 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 						{
 							bool reqActive = false; // preserves active req state which would be overwritten if a req list resulting in false comes after
 							std::string fplnRequest = "";
-							int fplnRequestTime = -1;
+							long long fplnRequestTime = -1;
 							bool updateProcessedFpln = false;
 
 							(void)AirportManager::update(adep, [&](vsid::apt::AirportData& data)
@@ -5457,19 +5528,67 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 										data.reqTime = fplnRequestTime;
 									});
 							}
-							
+
+							// remember the newest applied request msg to ignore stale msgs later on
+
+							if (isDep && lastReqTime >= 0 && !lastReqByDep)
+							{
+								(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
+									{
+										data.lastReqMsgByDep = true;
+									});
+							}
+							else if (!isDep && reqTime > lastReqTime)
+							{
+								(void)FplnManager::update(callsign, [reqTime](vsid::fpln::FplnData& data)
+									{
+										data.lastReqMsgTime = reqTime;
+										data.lastReqMsgByDep = false;
+									});
+							}
 						}
 						else
-							vsid::Logger::log(LogLevel::Debug, std::format("[{}] [{}] is not an active airport in req setting", callsign,
-								adep), vsid::DebugLevel::Dev);
+							vsid::Logger::log(
+								LogLevel::Debug,
+								vsid::DebugLevel::Dev,
+								false,
+								"[{}] [{}] is not an active airport in req setting",
+								callsign,
+								adep
+							);
 
 						messageHandler->removeFplnError(callsign, ERROR_FPLN_REQSET);
 					}
-					catch (std::out_of_range &e)
+					catch (std::out_of_range&)
 					{
 						if (!messageHandler->getFplnErrors(callsign).contains(ERROR_FPLN_REQSET))
 						{
-							vsid::Logger::log(LogLevel::Error, std::format("[{}] failed to set the request. Code: {}", callsign, ERROR_FPLN_REQSET));
+							vsid::Logger::log(
+								LogLevel::Error,
+								std::format(
+								"[{}] failed to set the request from scratch [{}]. "
+								"Missing parts or timestamp out of range. Code: {}",
+									callsign, 
+									scratchpad,
+									ERROR_FPLN_REQSET)
+							);
+
+							messageHandler->addFplnError(callsign, ERROR_FPLN_REQSET);
+						}
+					}
+					catch (std::invalid_argument&)
+					{
+						if (!messageHandler->getFplnErrors(callsign).contains(ERROR_FPLN_REQSET))
+						{
+							vsid::Logger::log(
+								LogLevel::Error,
+								std::format(
+									"[{}] failed to set the request from scratch [{}]. "
+									"Timestamp is not a number. Code: {}", 
+									callsign,
+									scratchpad,
+									ERROR_FPLN_REQSET)
+								);
 
 							messageHandler->addFplnError(callsign, ERROR_FPLN_REQSET);
 						}
