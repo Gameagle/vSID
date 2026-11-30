@@ -1,12 +1,20 @@
 [Changelog v0.16.0.1]
-:gear: **Changed Features / Behaviour**
-*	REQ - increase flight plan request time from int to long long (only a factor in the far future when int because to small)
+
+Main fixes for this hotfix
 
 :lady_beetle: **Fixes**
 *	FPLN - accidentally switched gnd state check in "clearance + startup" function disabling setting the startup state
 *	REQ - drop messages the request watch dog tries to restore that are (old) vsid messages (cancelling loops possibly triggered by 3rd parties)
 
-Other unrelated fixes that are also included
+Other unrelated fixes or additions that are also included
+
+:gear: **Changed Features / Behaviour**
+*	REQ - increase flight plan request time from int to long long (only a factor in the far future when int because to small)
+*	REQ - new helper function to set requests in the local lists (not for syncing)
+*	REQ - improved efficiency with in place deletion instead of copying request lists
+*	REQ - block requests for aircraft that are departed
+
+:lady_beetle: **Fixes**
 
 *	REQ - new 10 minute look ahead gate to drop bogus or malformed 3rd party messages
 *	REQ - malformed timestamps (e.g. 3rd party) could trigger a crash as once exception wasn't guarded. Cannot happen with stock vsid messages as they're alway properly formated

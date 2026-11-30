@@ -133,6 +133,20 @@ namespace vsid
 		//************************************
 		void removeFromRequests(const std::string& callsign, const std::string& icao);
 
+		/**
+		 * @brief Sets a request for the given callsign at the specified airport after removing it from all requests. 
+		 * Used for received request msgs and for local departure sequence moves (+/-).
+		 * This function does not sync but rather sets the request locally in the respective lists
+		 * @param callsign 
+		 * @param icao 
+		 * @param fplnRwy 
+		 * @param reqType 
+		 * @param isRwyReq 
+		 * @param reqTime 
+		 */
+		void setRequest(const std::string& callsign, const std::string& icao, const std::string& fplnRwy,
+		                const std::string& reqType, bool isRwyReq, long long reqTime);
+
 		//************************************
 		// Description: Retrieves the config parser as read-only for access to configs
 		// Method:    getConfigParser

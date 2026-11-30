@@ -1100,68 +1100,52 @@ vsid::Sid vsid::VSIDPlugin::processSid(EuroScopePlugIn::CFlightPlan& FlightPlan,
 
 void vsid::VSIDPlugin::removeFromRequests(const std::string& callsign, const std::string& icao)
 {
-	if (AirportManager::isActive(icao))
+	const auto aptData = AirportManager::getData(icao);
+
+	if (aptData == nullptr)
 	{
-		const auto aptData = AirportManager::getData(icao);
+		vsid::Logger::log(
+			LogLevel::Debug,
+			DebugLevel::Req,
+			false,
+			"[{}] couldn't be removed from requests at [{}] as the airport is invalid / inactive.",
+			callsign,
+			icao
+		);
 
-		if (aptData == nullptr)
+		return;
+	}
+
+	const auto callsignMatch = [&callsign](const auto& e) { return e.first == callsign; };
+	bool removed = false;
+
+	// erase in place
+
+	(void)AirportManager::update(icao, [&](vsid::apt::AirportData& data)
 		{
-			vsid::Logger::log(
-				LogLevel::Warning,
-				std::format("[{}] couldn't be removed from requests at [{}] as the airport was invalid.", callsign, icao)
-			);
-		}
-
-		auto& processed = FplnManager::getProcessed();
-
-		// create mutable request list and update airport data accordingly
-
-		auto mutableRequests = aptData->requests;
-
-		for (auto it = mutableRequests.begin(); it != mutableRequests.end(); ++it)
-		{
-			for (std::set<std::pair<std::string, long long>>::iterator jt = it->second.begin(); jt != it->second.end();)
+			for (auto& [type, reqSet] : data.requests)
 			{
-				if (jt->first != callsign)
-				{
-					++jt;
-					continue;
-				}
-				vsid::Logger::log(LogLevel::Debug, std::format("[{}] erasing from request [{}] at [{}]", callsign, it->first, icao), DebugLevel::Req);
+				if (std::erase_if(reqSet, callsignMatch) == 0) continue;
 
-				if (processed.contains(callsign))
-				{
-					(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
-						{
-							data.request = "";
-							data.reqTime = -1;
-						});
-				}
-				
-				jt = it->second.erase(jt);
+				vsid::Logger::log(
+					LogLevel::Debug,
+					DebugLevel::Req,
+					false,
+					"[{}] erasing from request [{}] at [{}]",
+					callsign,
+					type,
+					icao
+				);
+
+				removed = true;
 			}
-		}
 
-		(void)AirportManager::update(icao, [&mutableRequests](vsid::apt::AirportData& data)
+			for (auto& [type, rwys] : data.rwyrequests)
 			{
-				data.requests = mutableRequests;
-			});
-
-		// create mutable rwy request list and update airport data accordingly
-
-		auto mutableRwyRequests = aptData->rwyrequests;
-
-		for (auto& [type, rwys] : mutableRwyRequests)
-		{
-			for (auto it = rwys.begin(); it != rwys.end(); ++it)
-			{
-				for (auto jt = it->second.begin(); jt != it->second.end();)
+				for (auto& [rwy, reqSet] : rwys)
 				{
-					if (jt->first != callsign)
-					{
-						++jt;
-						continue;
-					}
+					if (std::erase_if(reqSet, callsignMatch) == 0) continue;
+
 					vsid::Logger::log(
 						LogLevel::Debug,
 						DebugLevel::Req,
@@ -1169,27 +1153,157 @@ void vsid::VSIDPlugin::removeFromRequests(const std::string& callsign, const std
 						"[{}] erasing from rwy request [{}/{}] at [{}]",
 						callsign,
 						type,
-						it->first,
+						rwy,
 						icao
 					);
 
-					if (processed.contains(callsign))
-					{
-						(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
-							{
-								data.request = "";
-								data.reqTime = -1;
-							});
-					}
-					
-					jt = it->second.erase(jt);
+					removed = true;
 				}
 			}
-		}
+		});
 
-		(void)AirportManager::update(icao, [&mutableRwyRequests](vsid::apt::AirportData& data)
+	if (removed && FplnManager::contains(callsign))
+	{
+		(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
 			{
-				data.rwyrequests = mutableRwyRequests;
+				data.request = "";
+				data.reqTime = -1;
+			});
+	}
+}
+
+void vsid::VSIDPlugin::setRequest(const std::string& callsign, const std::string& icao, const std::string& fplnRwy,
+	const std::string& reqType, bool isRwyReq, long long reqTime)
+{
+	const auto* processedFpln = FplnManager::getData(callsign);
+
+	if (processedFpln == nullptr)
+	{
+		vsid::Logger::log(
+			LogLevel::Warning,
+			std::format("[{}] flight plan is not processed in req setting", callsign)
+		);
+
+		return;
+	}
+
+	if (AirportManager::getData(icao) == nullptr)
+	{
+		vsid::Logger::log(
+			LogLevel::Warning,
+			std::format("[{}] is not an active airport. Request cannot be set", icao)
+		);
+
+		return;
+	};
+
+	const bool isDep = isRwyReq && reqType == "departure";
+	const long long lastReqTime = processedFpln->lastReqMsgTime;
+	const bool lastReqByDep = processedFpln->lastReqMsgByDep;
+
+	// clear all possible requests before setting a new one
+
+	this->removeFromRequests(callsign, icao);
+
+	// never set a request for an aircraft that has departed - mirrors the existing removals: ES ground state DEPA
+	// removes the departure request, GS >= 50 kts removes all requests. Holds while the ground state is DEPA.
+	// Catches late msgs and +/- on such aircraft. It was removed from all requests above
+
+	const EuroScopePlugIn::CFlightPlan FlightPlan = this->FlightPlanSelect(callsign.c_str());
+	const bool isDeparted = processedFpln->gndState == "DEPA";
+
+	if (isDeparted || vsid::fpln::isRolling(FlightPlan))
+	{
+		vsid::Logger::log(
+			LogLevel::Debug,
+			DebugLevel::Req,
+			false,
+			"[{}] not setting request [{}{}/{}] and removed from all requests. Aircraft has departed ({}).",
+			callsign,
+			isRwyReq ? "rwy " : "",
+			reqType,
+			reqTime,
+			isDeparted ? "DEPA" : "GS >= 50 kts"
+		);
+
+		return;
+	}
+
+	bool reqSet = false;
+
+	(void)AirportManager::update(icao, [&](vsid::apt::AirportData& data)
+		{
+			if (auto it = data.requests.find(reqType); it != data.requests.end())
+			{
+				vsid::Logger::log(
+					LogLevel::Debug,
+					std::format("[{}] (equal reqType) setting in requests in [{}]", callsign, it->first),
+					DebugLevel::Req
+				);
+
+				it->second.insert({ callsign, reqTime });
+
+				if (!isRwyReq) reqSet = true;
+			}
+
+			if (auto it = data.rwyrequests.find(reqType); it != data.rwyrequests.end())
+			{
+				if (!fplnRwy.empty())
+				{
+					// all runways the request belongs to: fpln rwy and every rwy combined with it
+					for (const auto& rwy : data.getAllTargetRwys(fplnRwy))
+					{
+						vsid::Logger::log(
+							LogLevel::Debug,
+							DebugLevel::Req,
+							false,
+							"[{}] setting in rwy requests in [{}/{}]",
+							callsign,
+							reqType,
+							rwy
+						);
+
+						it->second[rwy].insert({ callsign, reqTime });
+					}
+
+					if (isRwyReq) reqSet = true;
+				}
+				else if (isRwyReq)
+				{
+					vsid::Logger::log(
+						LogLevel::Warning,
+						std::format(
+							"[{}] to be set in runway requests, but runway hasn't been set in the flight plan.",
+							callsign
+						));
+				}
+			}
+		});
+
+	if (reqSet)
+	{
+		(void)FplnManager::update(callsign, [&reqType, isRwyReq, reqTime](vsid::fpln::FplnData& data)
+			{
+				data.request = isRwyReq ? "rwy " + reqType : reqType;
+				data.reqTime = reqTime;
+			});
+	}
+
+	// remember the newest applied request to ignore stale request msgs later on
+
+	if (isDep && lastReqTime >= 0 && !lastReqByDep)
+	{
+		(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
+			{
+				data.lastReqMsgByDep = true;
+			});
+	}
+	else if (!isDep && reqTime > lastReqTime)
+	{
+		(void)FplnManager::update(callsign, [reqTime](vsid::fpln::FplnData& data)
+			{
+				data.lastReqMsgTime = reqTime;
+				data.lastReqMsgByDep = false;
 			});
 	}
 }
@@ -2083,7 +2197,7 @@ void vsid::VSIDPlugin::OnFunctionCall(int FunctionId, const char * sItemString, 
 						}
 					}
 				}
-				else if (isRwyReq && isFplRwyReq && processedFpln.request.find(req)) // both current and stored req are rwy req and a (partial) match
+				else if (isRwyReq && isFplRwyReq && processedFpln.request.find(req) != std::string::npos) // both current and stored req are rwy req and a (partial) match
 				{
 					vsid::Logger::log(LogLevel::Debug, std::format("[{}] rwy req and stored req (partial) matches current req", callsign), vsid::DebugLevel::Req);
 
@@ -2103,7 +2217,7 @@ void vsid::VSIDPlugin::OnFunctionCall(int FunctionId, const char * sItemString, 
 						}
 					}
 				}
-				else if (!isRwyReq && isFplRwyReq && processedFpln.request.find(req))
+				else if (!isRwyReq && isFplRwyReq && processedFpln.request.find(req) != std::string::npos)
 				{
 					vsid::Logger::log(LogLevel::Debug, std::format("[{}] has rwy request and current non-rwy req (partial) matches", callsign), vsid::DebugLevel::Req);
 
@@ -5034,12 +5148,23 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 								}
 							}
 
+							// apply locally - every client runs the same move, no msgs are sent (.vsid sync resyncs the slots)
 							// shifted entries first, farthest back first
 							for (const auto& [shiftCs, shiftTime] : shifted | std::views::reverse)
 							{
 								auto shiftFpln = this->FlightPlanSelect(shiftCs.c_str());
 
-								if (shiftFpln.IsValid()) SyncManager::addRequest(shiftFpln, shiftCs, "rwy departure", shiftTime);
+								if (shiftFpln.IsValid())
+								{
+									this->setRequest(
+										shiftCs,
+										adep,
+										vsid::fpln::getAtcBlock(shiftFpln).second,
+										"departure",
+										true,
+										shiftTime
+									);
+								}
 								else
 								{
 									vsid::Logger::log(
@@ -5055,7 +5180,17 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 								}
 							}
 
-							if (reqTime) SyncManager::addRequest(FlightPlan, callsign, "rwy departure", *reqTime, false);
+							if (reqTime)
+							{
+								this->setRequest(
+									callsign,
+									adep,
+									fplnRwy,
+									"departure",
+									true,
+									*reqTime
+								);
+							}
 							else if (fplnRwy.empty())
 							{
 								vsid::Logger::log(
@@ -5065,6 +5200,10 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 										callsign)
 								);
 							}
+
+							// known exemption: the sender can't be told apart, so every
+							// client clears the '+'. A remaining '+' would be replayed as old scratch pad
+							FlightPlan.GetControllerAssignedData().SetScratchPadString("");
 						}
 						else
 						{
@@ -5193,12 +5332,22 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 								}
 							}
 
+							// apply locally - every client runs the same move, no msgs are sent (.vsid sync resyncs the slots)
 							// shifted entries first, farthest back first
 							for (const auto& [shiftCs, shiftTime] : shifted | std::views::reverse)
 							{
 								auto shiftFpln = this->FlightPlanSelect(shiftCs.c_str());
 
-								if (shiftFpln.IsValid()) SyncManager::addRequest(shiftFpln, shiftCs, "rwy departure", shiftTime);
+								if (shiftFpln.IsValid())
+								{
+									this->setRequest(
+										shiftCs,
+										adep,
+										vsid::fpln::getAtcBlock(shiftFpln).second,
+										"departure",
+										true,
+									shiftTime);
+								}
 								else
 								{
 									vsid::Logger::log(
@@ -5214,7 +5363,17 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 								}
 							}
 
-							if (reqTime) SyncManager::addRequest(FlightPlan, callsign, "rwy departure", *reqTime, false);
+							if (reqTime)
+							{
+								this->setRequest(
+									callsign,
+									adep,
+									fplnRwy,
+									"departure",
+									true,
+									*reqTime
+								);
+							}
 							else if (fplnRwy.empty())
 							{
 								vsid::Logger::log(
@@ -5224,6 +5383,10 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 										callsign)
 								);
 							}
+
+							// known exemption from "receivers never write": the sender can't be told apart, so every
+							// client clears the '-'. A remaining '-' would be replayed as old scratch pad
+							FlightPlan.GetControllerAssignedData().SetScratchPadString("");
 						}
 						else
 						{
@@ -5388,174 +5551,7 @@ void vsid::VSIDPlugin::OnFlightPlanControllerAssignedDataUpdate(EuroScopePlugIn:
 							}
 						}
 
-						// clear all possible requests before setting a new one
-
-						if (const auto* aptData = AirportManager::getData(adep); aptData)
-						{
-							bool reqActive = false; // preserves active req state which would be overwritten if a req list resulting in false comes after
-							std::string fplnRequest = "";
-							long long fplnRequestTime = -1;
-							bool updateProcessedFpln = false;
-
-							(void)AirportManager::update(adep, [&](vsid::apt::AirportData& data)
-							{
-								for (auto it = data.requests.begin(); it != data.requests.end(); ++it)
-								{
-									auto& requestSet = it->second;
-
-									for (auto jt = requestSet.begin(); jt != requestSet.end();)
-									{
-										if (jt->first != callsign)
-										{
-											++jt;
-											continue;
-										}
-
-										if (!reqActive)
-										{
-											fplnRequest = "";
-											fplnRequestTime = -1;
-											updateProcessedFpln = true;
-										}
-
-										vsid::Logger::log(
-											LogLevel::Debug,
-											std::format("[{}] removing from requests in [{}]", callsign, it->first),
-											vsid::DebugLevel::Req
-										);
-
-										jt = it->second.erase(jt);
-									}
-									if (it->first == reqType)
-									{
-										vsid::Logger::log(
-											LogLevel::Debug,
-											std::format("[{}] (equal reqType) setting in requests in [{}]", callsign, it->first),
-											vsid::DebugLevel::Req
-										);
-
-										it->second.insert({ callsign, reqTime });
-
-										if (!isRwyReq)
-										{
-											fplnRequest = reqType;
-											fplnRequestTime = reqTime;
-											updateProcessedFpln = true;
-
-											reqActive = true;
-										}
-									}
-								}
-
-								for (auto& [type, rwys] : data.rwyrequests)
-								{
-									for (auto it = rwys.begin(); it != rwys.end(); ++it)
-									{
-										for (auto jt = it->second.begin(); jt != it->second.end();)
-										{
-											if (jt->first != callsign)
-											{
-												++jt;
-												continue;
-											}
-
-											if (!reqActive)
-											{
-												fplnRequest = "";
-												fplnRequestTime = -1;
-												updateProcessedFpln = true;
-											}
-
-											// always erase first (local only, nothing is synced here). The entry is re-inserted
-											// into the target (combined) runways below and only that is synced
-
-											vsid::Logger::log(
-												LogLevel::Debug,
-												std::format(
-													"[{}] removing from rwy requests in [{}/{}]",
-													callsign,
-													type,
-													it->first),
-												vsid::DebugLevel::Req);
-
-											jt = it->second.erase(jt);
-										}
-									}
-									if (type == reqType && !fplnRwy.empty())
-									{
-										// all runways the request belongs to: fpln rwy and every rwy combined with it
-										for (const auto& rwy : data.getAllTargetRwys(fplnRwy))
-										{
-											vsid::Logger::log(
-												LogLevel::Debug,
-												DebugLevel::Req,
-												false,
-												"[{}] setting in rwy requests in [{}/{}]",
-												callsign,
-												type,
-												rwy
-											);
-
-											rwys[rwy].insert({ callsign, reqTime });
-										}
-
-										if (isRwyReq)
-										{
-											fplnRequest = "rwy " + reqType;
-											fplnRequestTime = reqTime;
-											updateProcessedFpln = true;
-
-											reqActive = true;
-										}
-									}
-									else if (isRwyReq && type == reqType && fplnRwy.empty())
-									{
-										vsid::Logger::log(
-											LogLevel::Warning,
-											std::format(
-												"[{}] to be set in runway requests, but runway hasn't been set in the flight plan.",
-												callsign
-											));
-									}
-								}
-							});
-
-							if (updateProcessedFpln)
-							{
-								(void)FplnManager::update(callsign, [fplnRequestTime, fplnRequest](vsid::fpln::FplnData& data)
-									{
-										data.request = fplnRequest;
-										data.reqTime = fplnRequestTime;
-									});
-							}
-
-							// remember the newest applied request msg to ignore stale msgs later on
-
-							if (isDep && lastReqTime >= 0 && !lastReqByDep)
-							{
-								(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
-									{
-										data.lastReqMsgByDep = true;
-									});
-							}
-							else if (!isDep && reqTime > lastReqTime)
-							{
-								(void)FplnManager::update(callsign, [reqTime](vsid::fpln::FplnData& data)
-									{
-										data.lastReqMsgTime = reqTime;
-										data.lastReqMsgByDep = false;
-									});
-							}
-						}
-						else
-							vsid::Logger::log(
-								LogLevel::Debug,
-								vsid::DebugLevel::Dev,
-								false,
-								"[{}] [{}] is not an active airport in req setting",
-								callsign,
-								adep
-							);
+						this->setRequest(callsign, adep, fplnRwy, reqType, isRwyReq, reqTime);
 
 						messageHandler->removeFplnError(callsign, ERROR_FPLN_REQSET);
 					}
