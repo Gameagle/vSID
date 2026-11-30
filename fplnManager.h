@@ -179,6 +179,30 @@ namespace vsid::fpln
 	//************************************
 	std::string findSidWpt(EuroScopePlugIn::CFlightPlan& FlightPlan);
 
+	/**
+	 * @brief Checks if the flight plan is rolling (ground speed >= 50 kts)
+	 * @param FlightPlan Euroscope flight plan
+	 * @return 
+	 */
+	inline bool isRolling(const EuroScopePlugIn::CFlightPlan& FlightPlan)
+	{
+		EuroScopePlugIn::CRadarTarget rt = FlightPlan.GetCorrelatedRadarTarget();
+
+		if (!rt.IsValid()) return false;
+		return rt.GetGS() >= 50;
+	}
+
+	/**
+	 * @brief Checks if the flight plan is rolling (ground speed >= 50 kts)
+	 * @param RadarTarget Euroscope radar target
+	 * @return 
+	 */
+	inline bool isRolling(const EuroScopePlugIn::CRadarTarget& RadarTarget)
+	{
+		if (!RadarTarget.IsValid()) return false;
+		return RadarTarget.GetGS() >= 50;
+	}
+
 	struct FplnData
 	{
 		bool atcRWY = false;
