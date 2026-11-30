@@ -1100,68 +1100,52 @@ vsid::Sid vsid::VSIDPlugin::processSid(EuroScopePlugIn::CFlightPlan& FlightPlan,
 
 void vsid::VSIDPlugin::removeFromRequests(const std::string& callsign, const std::string& icao)
 {
-	if (AirportManager::isActive(icao))
+	const auto aptData = AirportManager::getData(icao);
+
+	if (aptData == nullptr)
 	{
-		const auto aptData = AirportManager::getData(icao);
+		vsid::Logger::log(
+			LogLevel::Debug,
+			DebugLevel::Req,
+			false,
+			"[{}] couldn't be removed from requests at [{}] as the airport is invalid / inactive.",
+			callsign,
+			icao
+		);
 
-		if (aptData == nullptr)
+		return;
+	}
+
+	const auto callsignMatch = [&callsign](const auto& e) { return e.first == callsign; };
+	bool removed = false;
+
+	// erase in place
+
+	(void)AirportManager::update(icao, [&](vsid::apt::AirportData& data)
 		{
-			vsid::Logger::log(
-				LogLevel::Warning,
-				std::format("[{}] couldn't be removed from requests at [{}] as the airport was invalid.", callsign, icao)
-			);
-		}
-
-		auto& processed = FplnManager::getProcessed();
-
-		// create mutable request list and update airport data accordingly
-
-		auto mutableRequests = aptData->requests;
-
-		for (auto it = mutableRequests.begin(); it != mutableRequests.end(); ++it)
-		{
-			for (std::set<std::pair<std::string, long long>>::iterator jt = it->second.begin(); jt != it->second.end();)
+			for (auto& [type, reqSet] : data.requests)
 			{
-				if (jt->first != callsign)
-				{
-					++jt;
-					continue;
-				}
-				vsid::Logger::log(LogLevel::Debug, std::format("[{}] erasing from request [{}] at [{}]", callsign, it->first, icao), DebugLevel::Req);
+				if (std::erase_if(reqSet, callsignMatch) == 0) continue;
 
-				if (processed.contains(callsign))
-				{
-					(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
-						{
-							data.request = "";
-							data.reqTime = -1;
-						});
-				}
-				
-				jt = it->second.erase(jt);
+				vsid::Logger::log(
+					LogLevel::Debug,
+					DebugLevel::Req,
+					false,
+					"[{}] erasing from request [{}] at [{}]",
+					callsign,
+					type,
+					icao
+				);
+
+				removed = true;
 			}
-		}
 
-		(void)AirportManager::update(icao, [&mutableRequests](vsid::apt::AirportData& data)
+			for (auto& [type, rwys] : data.rwyrequests)
 			{
-				data.requests = mutableRequests;
-			});
-
-		// create mutable rwy request list and update airport data accordingly
-
-		auto mutableRwyRequests = aptData->rwyrequests;
-
-		for (auto& [type, rwys] : mutableRwyRequests)
-		{
-			for (auto it = rwys.begin(); it != rwys.end(); ++it)
-			{
-				for (auto jt = it->second.begin(); jt != it->second.end();)
+				for (auto& [rwy, reqSet] : rwys)
 				{
-					if (jt->first != callsign)
-					{
-						++jt;
-						continue;
-					}
+					if (std::erase_if(reqSet, callsignMatch) == 0) continue;
+
 					vsid::Logger::log(
 						LogLevel::Debug,
 						DebugLevel::Req,
@@ -1169,27 +1153,21 @@ void vsid::VSIDPlugin::removeFromRequests(const std::string& callsign, const std
 						"[{}] erasing from rwy request [{}/{}] at [{}]",
 						callsign,
 						type,
-						it->first,
+						rwy,
 						icao
 					);
 
-					if (processed.contains(callsign))
-					{
-						(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
-							{
-								data.request = "";
-								data.reqTime = -1;
-							});
-					}
-					
-					jt = it->second.erase(jt);
+					removed = true;
 				}
 			}
-		}
+		});
 
-		(void)AirportManager::update(icao, [&mutableRwyRequests](vsid::apt::AirportData& data)
+	if (removed && FplnManager::contains(callsign))
+	{
+		(void)FplnManager::update(callsign, [](vsid::fpln::FplnData& data)
 			{
-				data.rwyrequests = mutableRwyRequests;
+				data.request = "";
+				data.reqTime = -1;
 			});
 	}
 }
@@ -1226,6 +1204,30 @@ void vsid::VSIDPlugin::setRequest(const std::string& callsign, const std::string
 	// clear all possible requests before setting a new one
 
 	this->removeFromRequests(callsign, icao);
+
+	// never set a request for an aircraft that has departed - mirrors the existing removals: ES ground state DEPA
+	// removes the departure request, GS >= 50 kts removes all requests. Holds while the ground state is DEPA.
+	// Catches late msgs and +/- on such aircraft. It was removed from all requests above
+
+	const EuroScopePlugIn::CFlightPlan FlightPlan = this->FlightPlanSelect(callsign.c_str());
+	const bool isDeparted = processedFpln->gndState == "DEPA";
+
+	if (isDeparted || vsid::fpln::isRolling(FlightPlan))
+	{
+		vsid::Logger::log(
+			LogLevel::Debug,
+			DebugLevel::Req,
+			false,
+			"[{}] not setting request [{}{}/{}] and removed from all requests. Aircraft has departed ({}).",
+			callsign,
+			isRwyReq ? "rwy " : "",
+			reqType,
+			reqTime,
+			isDeparted ? "DEPA" : "GS >= 50 kts"
+		);
+
+		return;
+	}
 
 	bool reqSet = false;
 
