@@ -18,7 +18,7 @@ Other unrelated fixes or additions that are also included
 
 *	REQ - new 10 minute look ahead gate to drop bogus or malformed 3rd party messages
 *	REQ - malformed timestamps (e.g. 3rd party) could trigger a crash as once exception wasn't guarded. Cannot happen with stock vsid messages as they're alway properly formated
-
+*	GEN - wrong OnCompielCommand return type could swallow other plugins commands
 
 [Changelog v0.16.0]
 >[!NOTE]
