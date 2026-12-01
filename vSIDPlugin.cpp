@@ -4798,7 +4798,7 @@ bool vsid::VSIDPlugin::OnCompileCommand(const char* sCommandLine)
 		return false;
 	}
 
-	return true;
+	return false;
 }
 
 void vsid::VSIDPlugin::OnFlightPlanFlightPlanDataUpdate(EuroScopePlugIn::CFlightPlan FlightPlan)
